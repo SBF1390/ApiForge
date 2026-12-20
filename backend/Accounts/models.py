@@ -168,3 +168,38 @@ class User(AbstractBaseUser, PermissionsMixin):
 
     def __str__(self):
         return self.username
+
+class EmailChangeRequest(models.Model):
+
+    id = models.UUIDField(
+        primary_key = True,
+        default = uuid.uuid4,
+        editable = False,
+    )
+
+    user = models.OneToOneField(
+        User,
+        on_delete = models.CASCADE,
+        related_name = "email_change_request",
+    )
+
+    new_email = models.EmailField(max_length = 150)
+
+    # Used only when changing the Google identity.
+    new_google_id = models.CharField(
+        max_length = 255,
+        null = True,
+        blank = True,
+    )
+
+    new_first_name = models.CharField(
+        max_length = 75,
+        blank = True,
+    )
+
+    preserve_first_name = models.BooleanField(default = True)
+
+    created_at = models.DateTimeField(auto_now_add = True)
+
+    def __str__(self):
+        return f"{self.user.username}: {self.new_email}"

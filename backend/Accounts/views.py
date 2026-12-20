@@ -2,10 +2,7 @@ from datetime import timedelta
 import logging
 import re
 
-from rest_framework_simplejwt.token_blacklist.models import (
-    BlacklistedToken,
-    OutstandingToken,
-)
+from rest_framework_simplejwt.token_blacklist.models import (BlacklistedToken, OutstandingToken)
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from google.auth.transport import requests as google_requests
 from rest_framework_simplejwt.exceptions import TokenError
@@ -24,10 +21,18 @@ from rest_framework import status
 from django.conf import settings
 from django.core import signing
 
-from .serializers import (EmailVerificationSerializer, GoogleAuthSerializer,
-    LoginSerializer, PasswordChangeSerializer,
-    ProfileUpdateSerializer, RegisterSerializer,
-    ResendVerificationSerializer, UserSerializer)
+from .serializers import (ConfirmEmailChangeSerializer,
+    EmailVerificationSerializer,
+    GoogleAuthSerializer,
+    GoogleEmailChangeSerializer,
+    LoginSerializer,
+    PasswordChangeSerializer,
+    PasswordEmailChangeSerializer,
+    ProfileUpdateSerializer,
+    RegisterSerializer,
+    ResendVerificationSerializer,
+    UserSerializer)
+from .models import EmailChangeRequest
 
 User = get_user_model()
 logger = logging.getLogger(__name__)
@@ -35,6 +40,155 @@ logger = logging.getLogger(__name__)
 VERIFICATION_SALT = "accounts.email-verification"
 VERIFICATION_MAX_AGE = 60 * 60 * 24
 
+EMAIL_CHANGE_SALT = "accounts.email-change"
+EMAIL_CHANGE_MAX_AGE = 60 * 60 * 24
+
+
+def verify_google_token(raw_token):
+    client_id = getattr(settings, "GOOGLE_CLIENT_ID", "")
+
+    if not client_id:
+        raise ValueError("Google authentication is not configured.")
+
+    payload = google_id_token.verify_oauth2_token(
+        raw_token,
+        google_requests.Request(),
+        client_id,
+    )
+
+    if payload.get("iss") not in (
+        "accounts.google.com",
+        "https://accounts.google.com",
+    ):
+        raise ValueError("Invalid Google token issuer.")
+
+    google_sub = payload.get("sub")
+    email = payload.get("email", "").strip().lower()
+
+    if (
+        not google_sub
+        or not email
+        or payload.get("email_verified") is not True
+    ):
+        raise ValueError("Google account information is incomplete.")
+
+    return {
+        "google_id": google_sub,
+        "email": email,
+        "first_name": payload.get("given_name", "")[: 75],
+        "hosted_domain": (payload.get("hd") or "").lower(),
+    }
+
+def google_controls_email(identity):
+    email_domain = identity["email"].rsplit("@", 1)[-1]
+
+    return (
+        email_domain == "gmail.com"
+        or (
+            bool(identity["hosted_domain"])
+            and identity["hosted_domain"] == email_domain
+        )
+    )
+
+def invalidate_user_refresh_tokens(user):
+    outstanding_tokens = OutstandingToken.objects.filter(
+        user = user
+    )
+
+    for outstanding_token in outstanding_tokens:
+        BlacklistedToken.objects.get_or_create(
+            outstanding_token = outstanding_token
+        )
+
+def send_email_change_verification(change_request):
+    token = signing.dumps(
+        {
+            "request_id": str(change_request.pk),
+            "user_id": str(change_request.user_id),
+        },
+        salt = EMAIL_CHANGE_SALT,
+    )
+
+    send_mail(
+        subject = "Confirm your ApiForge email change",
+        message = (
+            "A request was made to change your ApiForge email address.\n\n"
+            "Use the following verification token to confirm the change:\n\n"
+            f"{token}\n\n"
+            "This token expires in 24 hours.\n"
+            "If you did not request this change, you can ignore this email."
+        ),
+        from_email = settings.DEFAULT_FROM_EMAIL,
+        recipient_list = [change_request.new_email],
+        fail_silently = False,
+    )
+
+def finalize_email_change(change_request):
+    with transaction.atomic():
+        user = User.objects.select_for_update().get(
+            pk = change_request.user_id
+        )
+
+        change_request = EmailChangeRequest.objects.select_for_update().get(
+            pk = change_request.pk,
+            user = user,
+        )
+
+        if User.objects.filter(
+            email__iexact = change_request.new_email
+        ).exclude(pk = user.pk).exists():
+            raise ValueError(
+                "An account with this email already exists."
+            )
+
+        if change_request.new_google_id:
+            if User.objects.filter(
+                google_id = change_request.new_google_id
+            ).exclude(pk = user.pk).exists():
+                raise ValueError(
+                    "This Google account is already linked to another account."
+                )
+
+        user.email = change_request.new_email
+        user.email_verified = True
+
+        if change_request.new_google_id:
+            user.google_id = change_request.new_google_id
+
+            if not change_request.preserve_first_name:
+                user.first_name = change_request.new_first_name
+
+        user.save(
+            update_fields = [
+                "email",
+                "email_verified",
+                "google_id",
+                "first_name",
+                "updated_at",
+            ]
+        )
+
+        invalidate_user_refresh_tokens(user)
+
+        change_request.delete()
+
+        return user
+
+def create_email_change_request(user, **defaults):
+
+    with transaction.atomic():
+        locked_user = User.objects.select_for_update().get(
+            pk = user.pk
+        )
+
+        EmailChangeRequest.objects.filter(
+            user = locked_user
+        ).delete()
+
+        return EmailChangeRequest.objects.create(
+            user = locked_user,
+            **defaults,
+        )
 
 def set_refresh_cookie(response, refresh_token):
     refresh_lifetime = settings.SIMPLE_JWT["REFRESH_TOKEN_LIFETIME"]
@@ -53,7 +207,6 @@ def set_refresh_cookie(response, refresh_token):
         path = "/api/v1/account/",
     )
 
-
 def clear_refresh_cookie(response):
     response.delete_cookie(
         key = "refresh_token",
@@ -65,7 +218,6 @@ def clear_refresh_cookie(response):
         ),
     )
 
-
 def set_csrf_cookie(response, request):
     response.set_cookie(
         key = settings.CSRF_COOKIE_NAME,
@@ -74,7 +226,6 @@ def set_csrf_cookie(response, request):
         samesite = getattr(settings, "CSRF_COOKIE_SAMESITE", "Lax"),
     )
 
-
 def send_verification_email(user):
     token = signing.dumps(
         {"user_id": str(user.pk)},
@@ -82,9 +233,9 @@ def send_verification_email(user):
     )
 
     send_mail(
-        subject = "Verify your API Manager account",
+        subject = "Verify your ApiForge account",
         message = (
-            "Welcome to API Manager!\n\n"
+            "Welcome to ApiForge!\n\n"
             "Use the following verification token to verify your email:\n\n"
             f"{token}\n\n"
             "This token expires in 24 hours."
@@ -600,5 +751,385 @@ class GoogleAuthView(APIView):
 
         set_refresh_cookie(response, refresh)
         set_csrf_cookie(response, self.request)
+
+        return response
+
+class PasswordEmailChangeView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        user = request.user
+
+        if user.google_id:
+            return Response(
+                {
+                    "detail": (
+                        "Google accounts must authenticate with "
+                        "their current and new Google accounts."
+                    )
+                },
+                status = status.HTTP_403_FORBIDDEN,
+            )
+
+        serializer = PasswordEmailChangeSerializer(
+            data = request.data,
+            context = {"request": request},
+        )
+        serializer.is_valid(raise_exception = True)
+
+        new_email = serializer.validated_data["new_email"]
+
+        try:
+            change_request = create_email_change_request(
+                user,
+                new_email = new_email,
+                new_google_id = None,
+                new_first_name = "",
+                preserve_first_name = True,
+            )
+
+        except IntegrityError:
+            return Response(
+                {"detail": "Unable to create the email-change request."},
+                status = status.HTTP_409_CONFLICT,
+            )
+
+        try:
+            send_email_change_verification(change_request)
+
+        except Exception:
+            logger.exception(
+                "Could not send email-change verification to user %s",
+                user.pk,
+            )
+
+            EmailChangeRequest.objects.filter(
+                pk = change_request.pk,
+                user = user,
+            ).delete()
+
+            return Response(
+                {
+                    "detail": (
+                        "Unable to send the verification email right now."
+                    )
+                },
+                status = status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        return Response(
+            {
+                "detail": (
+                    "A verification link has been sent to your new email. "
+                    "Your current email remains unchanged until confirmation."
+                )
+            },
+            status = status.HTTP_200_OK,
+        )
+
+
+class GoogleEmailChangeView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        user = request.user
+
+        # This endpoint is exclusively for Google-based accounts.
+        if not user.google_id:
+            return Response(
+                {
+                    "detail": (
+                        "This endpoint is only for Google-only accounts."
+                    )
+                },
+                status = status.HTTP_403_FORBIDDEN,
+            )
+
+        serializer = GoogleEmailChangeSerializer(data = request.data)
+        serializer.is_valid(raise_exception = True)
+
+        # Verify ownership of the current Google account and identity
+        # of the Google account that will replace it.
+        try:
+            old_identity = verify_google_token(
+                serializer.validated_data["old_id_token"]
+            )
+
+            new_identity = verify_google_token(
+                serializer.validated_data["new_id_token"]
+            )
+
+        except ValueError:
+            return Response(
+                {
+                    "detail": (
+                        "One of the Google identity tokens is invalid "
+                        "or expired."
+                    )
+                },
+                status = status.HTTP_401_UNAUTHORIZED,
+            )
+
+        # The old token must belong to the currently authenticated user.
+        if (
+            old_identity["google_id"] != user.google_id
+            or old_identity["email"] != user.email.lower()
+        ):
+            return Response(
+                {
+                    "detail": (
+                        "The current Google identity does not match "
+                        "this account."
+                    )
+                },
+                status = status.HTTP_403_FORBIDDEN,
+            )
+
+        # Reject attempts to change to the same Google identity.
+        if new_identity["google_id"] == user.google_id:
+            return Response(
+                {
+                    "detail": (
+                        "This is already your linked Google account."
+                    )
+                },
+                status = status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Reject attempts to change to the same email address.
+        if new_identity["email"] == user.email.lower():
+            return Response(
+                {
+                    "detail": (
+                        "This is already your current email address."
+                    )
+                },
+                status = status.HTTP_400_BAD_REQUEST,
+            )
+
+        # The new email must not belong to another account.
+        if User.objects.filter(
+            email__iexact = new_identity["email"]
+        ).exclude(pk = user.pk).exists():
+            return Response(
+                {
+                    "detail": (
+                        "An account with this email already exists."
+                    )
+                },
+                status = status.HTTP_409_CONFLICT,
+            )
+
+        # The new Google identity must not be linked to another account.
+        if User.objects.filter(
+            google_id = new_identity["google_id"]
+        ).exclude(pk = user.pk).exists():
+            return Response(
+                {
+                    "detail": (
+                        "This Google account is already linked "
+                        "to another account."
+                    )
+                },
+                status = status.HTTP_409_CONFLICT,
+            )
+
+        preserve_name = serializer.validated_data[
+            "preserve_first_name"
+        ]
+
+        # Initialize this before the try block so exception handling
+        # never references an unassigned variable.
+        change_request = None
+
+        try:
+            # Create a fresh request, replacing any previous pending
+            # email-change request for this user.
+            change_request = create_email_change_request(
+                user,
+                new_email = new_identity["email"],
+                new_google_id = new_identity["google_id"],
+                new_first_name = new_identity["first_name"],
+                preserve_first_name = preserve_name,
+            )
+
+            # Gmail and matching Google Workspace domains are treated
+            # as Google-authoritative under the existing signup policy.
+            if google_controls_email(new_identity):
+                updated_user = finalize_email_change(change_request)
+
+                response = Response(
+                    {
+                        "detail": (
+                            "Google account updated successfully."
+                        ),
+                        "user": UserSerializer(updated_user).data,
+                        "verification_required": False,
+                    },
+                    status = status.HTTP_200_OK,
+                )
+
+                # The finalization invalidates all refresh tokens.
+                clear_refresh_cookie(response)
+
+                return response
+
+            # Other Google-verified domains require an additional
+            # verification email before the account is updated.
+            send_email_change_verification(change_request)
+
+        except ValueError as exc:
+            logger.warning(
+                "Google email change rejected for user %s: %s",
+                user.pk,
+                exc,
+            )
+
+            return Response(
+                {"detail": str(exc)},
+                status = status.HTTP_409_CONFLICT,
+            )
+
+        except IntegrityError:
+            logger.warning(
+                "Google email change uniqueness conflict for user %s",
+                user.pk,
+            )
+
+            return Response(
+                {
+                    "detail": (
+                        "This email or Google account is already in use."
+                    )
+                },
+                status = status.HTTP_409_CONFLICT,
+            )
+
+        except Exception:
+            logger.exception(
+                "Could not process Google email change for user %s",
+                user.pk,
+            )
+
+            # Delete only the request created by this operation.
+            # Do not accidentally delete a newer request.
+            if change_request is not None:
+                EmailChangeRequest.objects.filter(
+                    pk = change_request.pk,
+                    user = user,
+                ).delete()
+
+            return Response(
+                {
+                    "detail": (
+                        "Unable to process the email change right now. "
+                        "Please try again later."
+                    )
+                },
+                status = status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        return Response(
+            {
+                "detail": (
+                    "A verification email has been sent to your new "
+                    "email address. Your current account details "
+                    "remain unchanged until verification."
+                ),
+                "verification_required": True,
+            },
+            status = status.HTTP_202_ACCEPTED,
+        )
+
+class ConfirmEmailChangeView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        serializer = ConfirmEmailChangeSerializer(data = request.data)
+        serializer.is_valid(raise_exception = True)
+
+        try:
+            payload = signing.loads(
+                serializer.validated_data["token"],
+                salt = EMAIL_CHANGE_SALT,
+                max_age = EMAIL_CHANGE_MAX_AGE,
+            )
+
+        except signing.SignatureExpired:
+            return Response(
+                {"detail": "Email-change verification has expired."},
+                status = status.HTTP_400_BAD_REQUEST,
+            )
+
+        except signing.BadSignature:
+            return Response(
+                {"detail": "Invalid email-change verification token."},
+                status = status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            change_request = EmailChangeRequest.objects.get(
+                pk = payload["request_id"],
+                user_id = payload["user_id"],
+            )
+
+        except (
+            EmailChangeRequest.DoesNotExist,
+            KeyError,
+            ValueError,
+            TypeError,
+        ):
+            return Response(
+                {
+                    "detail": (
+                        "This email-change request is invalid "
+                        "or has already been completed."
+                    )
+                },
+                status = status.HTTP_400_BAD_REQUEST,
+            )
+
+        if change_request.created_at < timezone.now() - timedelta(
+            seconds = EMAIL_CHANGE_MAX_AGE
+        ):
+            change_request.delete()
+
+            return Response(
+                {"detail": "Email-change verification has expired."},
+                status = status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            user = finalize_email_change(change_request)
+
+        except ValueError as exc:
+            return Response(
+                {"detail": str(exc)},
+                status = status.HTTP_409_CONFLICT,
+            )
+
+        except IntegrityError:
+            return Response(
+                {
+                    "detail": (
+                        "The email or Google account is already in use."
+                    )
+                },
+                status = status.HTTP_409_CONFLICT,
+            )
+
+        response = Response(
+            {
+                "detail": (
+                    "Email address changed successfully. "
+                    "Please log in again."
+                ),
+                "user": UserSerializer(user).data,
+            },
+            status = status.HTTP_200_OK,
+        )
+
+        clear_refresh_cookie(response)
 
         return response

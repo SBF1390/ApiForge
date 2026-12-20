@@ -218,7 +218,68 @@ class ResendVerificationSerializer(serializers.Serializer):
 
 
 class GoogleAuthSerializer(serializers.Serializer):
-    id_token = serializers.CharField(
-        write_only = True,
-        trim_whitespace = True,
-    )
+        id_token = serializers.CharField(
+            write_only = True,
+            trim_whitespace = True,
+        )
+
+class PasswordEmailChangeSerializer(serializers.Serializer):
+
+        current_password = serializers.CharField(
+            write_only = True,
+            trim_whitespace = False,
+        )
+
+        new_email = serializers.EmailField()
+
+        def validate_current_password(self, value):
+            user = self.context["request"].user
+
+            if not user.check_password(value):
+                raise serializers.ValidationError(
+                    "Current password is incorrect."
+                )
+
+            return value
+
+        def validate_new_email(self, value):
+            value = value.strip().lower()
+            user = self.context["request"].user
+
+            if value == user.email.lower():
+                raise serializers.ValidationError(
+                    "This is already your current email address."
+                )
+
+            if User.objects.filter(email__iexact = value).exclude(
+                pk = user.pk
+            ).exists():
+                raise serializers.ValidationError(
+                    "An account with this email already exists."
+                )
+
+            return value
+
+
+class GoogleEmailChangeSerializer(serializers.Serializer):
+
+        old_id_token = serializers.CharField(
+            write_only = True,
+            trim_whitespace = True,
+        )
+
+        new_id_token = serializers.CharField(
+            write_only = True,
+            trim_whitespace = True,
+        )
+
+        preserve_first_name = serializers.BooleanField(
+            default = True,
+        )
+
+
+class ConfirmEmailChangeSerializer(serializers.Serializer):
+
+        token = serializers.CharField(
+            trim_whitespace = True,
+        )
