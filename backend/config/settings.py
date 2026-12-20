@@ -174,7 +174,7 @@ SIMPLE_JWT = {
 
 # Development email configuration.
 # Verification emails will appear in the terminal.
-EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend"
+EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
 DEFAULT_FROM_EMAIL = "noreply@apimanager.local"
 
 

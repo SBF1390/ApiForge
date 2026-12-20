@@ -1,20 +1,11 @@
 from django.urls import path
 
-from .views import (
-    LoginView,
-    LogoutView,
-    MeView,
-    PasswordChangeView,
-    RefreshView,
-    RegisterView,
-    ResendVerificationView,
-    VerifyEmailView,
-    GoogleAuthView,
-    PasswordEmailChangeView,
-    ConfirmEmailChangeView,
-    GoogleEmailChangeView
-)
-
+from .views import (ConfirmEmailChangeView, GoogleAuthView,
+                    GoogleEmailChangeView, LoginView, LogoutView, MeView,
+                    PasswordChangeView, PasswordEmailChangeView,
+                    PasswordResetConfirmView, PasswordResetRequestView,
+                    RefreshView, RegisterView, ResendVerificationView,
+                    VerifyEmailView)
 
 urlpatterns = [
     path("register/", RegisterView.as_view(), name = "register"),
@@ -24,6 +15,8 @@ urlpatterns = [
     path("logout/", LogoutView.as_view(), name = "logout"),
     path("me/", MeView.as_view(), name = "me"),
     path("password/change/", PasswordChangeView.as_view(), name = "password-change",),
+    path("password/reset/request/", PasswordResetRequestView.as_view(), name = "password-reset-request"),
+    path("password/reset/confirm/", PasswordResetConfirmView.as_view(), name = "password-reset-confirm"),
     path("resend-verification/", ResendVerificationView.as_view(), name = "resend-verification",),
     path("google/", GoogleAuthView.as_view(), name = "google-auth"),
     path("email/change/password/", PasswordEmailChangeView.as_view(), name = "email-change-password",),

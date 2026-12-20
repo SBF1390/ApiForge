@@ -283,3 +283,25 @@ class ConfirmEmailChangeSerializer(serializers.Serializer):
         token = serializers.CharField(
             trim_whitespace = True,
         )
+
+
+class PasswordResetRequestSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+
+    def validate_email(self, value):
+        return value.strip().lower()
+
+
+class PasswordResetConfirmSerializer(serializers.Serializer):
+    uid = serializers.CharField(trim_whitespace = True)
+    token = serializers.CharField(trim_whitespace = True)
+    new_password = serializers.CharField(write_only = True, trim_whitespace = False)
+    new_password_confirm = serializers.CharField(write_only = True, trim_whitespace = False)
+
+    def validate(self, attrs):
+        if attrs["new_password"] != attrs["new_password_confirm"]:
+            raise serializers.ValidationError({
+                "new_password_confirm": "Passwords do not match."
+            })
+        validate_password(attrs["new_password"])
+        return attrs

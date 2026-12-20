@@ -4,6 +4,7 @@ import re
 
 from rest_framework_simplejwt.token_blacklist.models import (BlacklistedToken, OutstandingToken)
 from rest_framework.permissions import AllowAny, IsAuthenticated
+from django.contrib.auth.tokens import default_token_generator
 from google.auth.transport import requests as google_requests
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -31,8 +32,13 @@ from .serializers import (ConfirmEmailChangeSerializer,
     ProfileUpdateSerializer,
     RegisterSerializer,
     ResendVerificationSerializer,
-    UserSerializer)
+    UserSerializer,
+    PasswordResetConfirmSerializer,
+    PasswordResetRequestSerializer)
+
+from .throttles import AuthRateThrottle
 from .models import EmailChangeRequest
+
 
 User = get_user_model()
 logger = logging.getLogger(__name__)
@@ -79,17 +85,6 @@ def verify_google_token(raw_token):
         "hosted_domain": (payload.get("hd") or "").lower(),
     }
 
-def google_controls_email(identity):
-    email_domain = identity["email"].rsplit("@", 1)[-1]
-
-    return (
-        email_domain == "gmail.com"
-        or (
-            bool(identity["hosted_domain"])
-            and identity["hosted_domain"] == email_domain
-        )
-    )
-
 def invalidate_user_refresh_tokens(user):
     outstanding_tokens = OutstandingToken.objects.filter(
         user = user
@@ -134,6 +129,13 @@ def finalize_email_change(change_request):
             user = user,
         )
 
+        # Expiry is checked after locking the request, so a request cannot
+        # pass an earlier check and then be finalized after it expires.
+        if change_request.created_at < timezone.now() - timedelta(
+            seconds = EMAIL_CHANGE_MAX_AGE
+        ):
+            raise ValueError("Email-change verification has expired.")
+
         if User.objects.filter(
             email__iexact = change_request.new_email
         ).exclude(pk = user.pk).exists():
@@ -149,6 +151,7 @@ def finalize_email_change(change_request):
                     "This Google account is already linked to another account."
                 )
 
+        previous_email = user.email
         user.email = change_request.new_email
         user.email_verified = True
 
@@ -170,7 +173,23 @@ def finalize_email_change(change_request):
 
         invalidate_user_refresh_tokens(user)
 
+        # Notify the previous address after the account change is committed.
+        # Delivery failure must not roll back a verified identity change.
+        new_email = change_request.new_email
         change_request.delete()
+        transaction.on_commit(
+            lambda: send_mail(
+                subject = "Your ApiForge email address was changed",
+                message = (
+                    "The email address on your ApiForge account was changed "
+                    f"to {new_email}. If you did not make this change, "
+                    "contact support immediately."
+                ),
+                from_email = settings.DEFAULT_FROM_EMAIL,
+                recipient_list = [previous_email],
+                fail_silently = True,
+            )
+        )
 
         return user
 
@@ -247,13 +266,24 @@ def send_verification_email(user):
 
 
 class RegisterView(APIView):
+    throttle_classes = [AuthRateThrottle]
+    throttle_scope = "register"
     permission_classes = [AllowAny]
 
     def post(self, request):
         serializer = RegisterSerializer(data = request.data)
         serializer.is_valid(raise_exception = True)
 
-        user = serializer.save()
+        try:
+            # Serializer checks provide friendly errors; database constraints
+            # remain the final authority when two requests race.
+            with transaction.atomic():
+                user = serializer.save()
+        except IntegrityError:
+            return Response(
+                {"detail": "An account with this username or email already exists."},
+                status = status.HTTP_409_CONFLICT,
+            )
 
         try:
             send_verification_email(user)
@@ -343,7 +373,10 @@ class VerifyEmailView(APIView):
             status = status.HTTP_200_OK,
         )
 
+
 class ResendVerificationView(APIView):
+    throttle_classes = [AuthRateThrottle]
+    throttle_scope = "resend_verification"
     permission_classes = [AllowAny]
 
     def post(self, request):
@@ -384,7 +417,10 @@ class ResendVerificationView(APIView):
             status = status.HTTP_200_OK,
         )
 
+
 class LoginView(APIView):
+    throttle_classes = [AuthRateThrottle]
+    throttle_scope = "login"
     permission_classes = [AllowAny]
 
     def post(self, request):
@@ -425,42 +461,41 @@ class RefreshView(APIView):
             )
 
         try:
-            old_refresh = RefreshToken(raw_token)
-            user_id_field = settings.SIMPLE_JWT.get(
-                "USER_ID_CLAIM",
-                "user_id",
-            )
-            user_id = old_refresh[user_id_field]
+            # Read the subject first, then lock the user and validate the
+            # refresh token again. Concurrent refresh requests for one user
+            # are serialized, preventing both from rotating the same token.
+            unverified_refresh = RefreshToken(raw_token)
+            user_id_field = settings.SIMPLE_JWT.get("USER_ID_CLAIM", "user_id")
+            user_id = unverified_refresh[user_id_field]
 
-            user = User.objects.get(
-                **{
-                    settings.SIMPLE_JWT.get("USER_ID_FIELD", "id"): user_id
-                }
-            )
+            with transaction.atomic():
+                user = User.objects.select_for_update().get(
+                    **{settings.SIMPLE_JWT.get("USER_ID_FIELD", "id"): user_id}
+                )
+                old_refresh = RefreshToken(raw_token)
 
-            if not user.is_active:
+                if not user.is_active:
+                    old_refresh.blacklist()
+
+                    response = Response(
+                        {"detail": "This account is not active."},
+                        status = status.HTTP_403_FORBIDDEN,
+                    )
+                    clear_refresh_cookie(response)
+                    return response
+
                 old_refresh.blacklist()
+                new_refresh = RefreshToken.for_user(user)
 
                 response = Response(
-                    {"detail": "This account is not active."},
-                    status = status.HTTP_403_FORBIDDEN,
+                    {"access": str(new_refresh.access_token)},
+                    status = status.HTTP_200_OK,
                 )
-                clear_refresh_cookie(response)
+
+                set_refresh_cookie(response, new_refresh)
+                set_csrf_cookie(response, request)
+
                 return response
-
-            old_refresh.blacklist()
-            new_refresh = RefreshToken.for_user(user)
-
-            response = Response(
-                {"access": str(new_refresh.access_token)},
-                status = status.HTTP_200_OK,
-            )
-
-            set_refresh_cookie(response, new_refresh)
-            set_csrf_cookie(response, request)
-
-            return response
-
         except (TokenError, User.DoesNotExist, KeyError, ValueError):
             response = Response(
                 {"detail": "Refresh token is invalid or expired."},
@@ -468,6 +503,7 @@ class RefreshView(APIView):
             )
             clear_refresh_cookie(response)
             return response
+
 
 @method_decorator(csrf_protect, name = "dispatch")
 class LogoutView(APIView):
@@ -577,8 +613,18 @@ def generate_google_username(email):
 
     return username
 
+def google_controls_email_policy(identity):
+    email_domain = identity["email"].rsplit("@", 1)[-1]
+    hosted_domain = identity.get("hosted_domain", "")
+    return (
+        email_domain == "gmail.com"
+        or (bool(hosted_domain) and hosted_domain == email_domain)
+    )
+
 
 class GoogleAuthView(APIView):
+    throttle_classes = [AuthRateThrottle]
+    throttle_scope = "google_auth"
     permission_classes = [AllowAny]
     authentication_classes = []
 
@@ -586,50 +632,20 @@ class GoogleAuthView(APIView):
         serializer = GoogleAuthSerializer(data = request.data)
         serializer.is_valid(raise_exception = True)
 
-        client_id = getattr(settings, "GOOGLE_CLIENT_ID", "")
-
-        if not client_id:
-            logger.error("GOOGLE_CLIENT_ID is not configured.")
-
-            return Response(
-                {"detail": "Google authentication is not configured."},
-                status = status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
-
-        raw_token = serializer.validated_data["id_token"]
-
         try:
-            payload = google_id_token.verify_oauth2_token(
-                raw_token,
-                google_requests.Request(),
-                client_id,
+            identity = verify_google_token(serializer.validated_data["id_token"])
+        except ValueError as exc:
+            message = str(exc)
+            code = (
+                status.HTTP_503_SERVICE_UNAVAILABLE
+                if "not configured" in message.lower()
+                else status.HTTP_401_UNAUTHORIZED
             )
-        except ValueError:
-            return Response(
-                {"detail": "Invalid or expired Google token."},
-                status = status.HTTP_401_UNAUTHORIZED,
-            )
+            return Response({"detail": message}, status = code)
 
-        # Verify the token issuer explicitly.
-        if payload.get("iss") not in (
-            "accounts.google.com",
-            "https://accounts.google.com",
-        ):
-            return Response(
-                {"detail": "Invalid Google token issuer."},
-                status = status.HTTP_401_UNAUTHORIZED,
-            )
-
-        google_sub = payload.get("sub")
-        email = payload.get("email", "").strip().lower()
-        email_verified = payload.get("email_verified") is True
-        first_name = payload.get("given_name", "")[: 75]
-
-        if not google_sub or not email or not email_verified:
-            return Response(
-                {"detail": "Google account information is incomplete or unverified."},
-                status = status.HTTP_400_BAD_REQUEST,
-            )
+        google_sub = identity["google_id"]
+        email = identity["email"]
+        first_name = identity["first_name"]
 
         # First, find an account already linked to this Google identity.
         user = User.objects.filter(google_id = google_sub).first()
@@ -666,19 +682,8 @@ class GoogleAuthView(APIView):
                 status = status.HTTP_409_CONFLICT,
             )
 
-        email_domain = email.rsplit("@", 1)[-1]
-
-        # Google is authoritative for Gmail addresses and verified
-        # Google Workspace addresses with a matching hosted domain.
-        hosted_domain = (payload.get("hd") or "").lower()
-
-        google_controls_email = (
-            email_domain == "gmail.com"
-            or (
-                bool(hosted_domain)
-                and hosted_domain == email_domain
-            )
-        )
+        # Keep signup and email-change identity policy in one helper.
+        google_controls_email = google_controls_email_policy(identity)
 
         account_status = (
             User.Status.ACTIVE
@@ -686,25 +691,38 @@ class GoogleAuthView(APIView):
             else User.Status.PENDING
         )
 
-        try:
-            with transaction.atomic():
-                user = User.objects.create_user(
-                    username = generate_google_username(email),
-                    email = email,
-                    password = None,
-                    first_name = first_name,
-                    google_id = google_sub,
-                    status = account_status,
-                    email_verified = google_controls_email,
-                )
+        user = None
+        for attempt in range(5):
+            try:
+                with transaction.atomic():
+                    user = User.objects.create_user(
+                        username = generate_google_username(email),
+                        email = email,
+                        password = None,
+                        first_name = first_name,
+                        google_id = google_sub,
+                        status = account_status,
+                        email_verified = google_controls_email,
+                    )
+                break
+            except IntegrityError:
+                # If email/Google ID was claimed concurrently, this is a real
+                # identity conflict. Otherwise retry a fresh username.
+                if (
+                    User.objects.filter(email__iexact = email).exists()
+                    or User.objects.filter(google_id = google_sub).exists()
+                ):
+                    return Response(
+                        {"detail": "An account with these credentials already exists."},
+                        status = status.HTTP_409_CONFLICT,
+                    )
+                if attempt == 4:
+                    logger.exception("Could not allocate a unique Google username")
+                    return Response(
+                        {"detail": "Unable to create an account right now. Please try again."},
+                        status = status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
 
-        except IntegrityError:
-            # A concurrent registration may have claimed this email
-            # or Google identity.
-            return Response(
-                {"detail": "An account with these credentials already exists."},
-                status = status.HTTP_409_CONFLICT,
-            )
 
         if not google_controls_email:
             try:
@@ -754,7 +772,10 @@ class GoogleAuthView(APIView):
 
         return response
 
+
 class PasswordEmailChangeView(APIView):
+    throttle_classes = [AuthRateThrottle]
+    throttle_scope = "email_change"
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
@@ -829,6 +850,8 @@ class PasswordEmailChangeView(APIView):
 
 
 class GoogleEmailChangeView(APIView):
+    throttle_classes = [AuthRateThrottle]
+    throttle_scope = "email_change"
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
@@ -955,7 +978,7 @@ class GoogleEmailChangeView(APIView):
 
             # Gmail and matching Google Workspace domains are treated
             # as Google-authoritative under the existing signup policy.
-            if google_controls_email(new_identity):
+            if google_controls_email_policy(new_identity):
                 updated_user = finalize_email_change(change_request)
 
                 response = Response(
@@ -1041,6 +1064,7 @@ class GoogleEmailChangeView(APIView):
             status = status.HTTP_202_ACCEPTED,
         )
 
+
 class ConfirmEmailChangeView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
@@ -1090,16 +1114,6 @@ class ConfirmEmailChangeView(APIView):
                 status = status.HTTP_400_BAD_REQUEST,
             )
 
-        if change_request.created_at < timezone.now() - timedelta(
-            seconds = EMAIL_CHANGE_MAX_AGE
-        ):
-            change_request.delete()
-
-            return Response(
-                {"detail": "Email-change verification has expired."},
-                status = status.HTTP_400_BAD_REQUEST,
-            )
-
         try:
             user = finalize_email_change(change_request)
 
@@ -1132,4 +1146,87 @@ class ConfirmEmailChangeView(APIView):
 
         clear_refresh_cookie(response)
 
+        return response
+
+
+class PasswordResetRequestView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [AuthRateThrottle]
+    throttle_scope = "password_reset_request"
+
+    def post(self, request):
+        serializer = PasswordResetRequestSerializer(data = request.data)
+        serializer.is_valid(raise_exception = True)
+        email = serializer.validated_data["email"]
+        user = User.objects.filter(email__iexact = email).first()
+
+        # Identical response for unknown addresses prevents account discovery.
+        if user and user.is_active and not user.google_id:
+            token = default_token_generator.make_token(user)
+            try:
+                send_mail(
+                    subject = "Reset your ApiForge password",
+                    message = (
+                        "A password reset was requested for your ApiForge account.\n\n"
+                        f"Account ID: {user.pk}\n"
+                        f"Use this token to set a new password:\n\n{token}\n\n"
+                        "This token expires according to the Django PASSWORD_RESET_TIMEOUT setting. If you did not request this, ignore this email."
+                    ),
+                    from_email = settings.DEFAULT_FROM_EMAIL,
+                    recipient_list = [user.email],
+                    fail_silently = False,
+                )
+            except Exception:
+                logger.exception("Password reset email failed for user %s", user.pk)
+                # Keep the public response identical even when delivery fails.
+                # Logs retain the operational detail without exposing account state.
+
+        return Response(
+            {"detail": "If an eligible account exists, a password reset email has been sent."},
+            status = status.HTTP_200_OK,
+        )
+
+
+class PasswordResetConfirmView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [AuthRateThrottle]
+    throttle_scope = "password_reset_confirm"
+
+    def post(self, request):
+        serializer = PasswordResetConfirmSerializer(data = request.data)
+        serializer.is_valid(raise_exception = True)
+        try:
+            user_id = serializer.validated_data["uid"]
+        except (KeyError, TypeError):
+            return Response({"detail": "Invalid password reset request."}, status = status.HTTP_400_BAD_REQUEST)
+
+        try:
+            with transaction.atomic():
+                user = User.objects.select_for_update().get(pk = user_id)
+                if not default_token_generator.check_token(user, serializer.validated_data["token"]):
+                    return Response({"detail": "Invalid or expired password reset token."}, status = status.HTTP_400_BAD_REQUEST)
+                if user.google_id:
+                    return Response(
+                        {"detail": "Google accounts must manage passwords through Google."},
+                        status = status.HTTP_403_FORBIDDEN,
+                    )
+                if not user.is_active:
+                    return Response({"detail": "This account is not active."}, status = status.HTTP_403_FORBIDDEN)
+                user.set_password(serializer.validated_data["new_password"])
+                user.save(update_fields = ["password", "updated_at"])
+                for token in OutstandingToken.objects.filter(user = user):
+                    BlacklistedToken.objects.get_or_create(outstanding_token = token)
+        except User.DoesNotExist:
+            return Response({"detail": "Invalid password reset token."}, status = status.HTTP_400_BAD_REQUEST)
+
+        response = Response(
+            {"detail": "Password reset successfully. Please sign in again."},
+            status = status.HTTP_200_OK,
+        )
+        response.delete_cookie(
+            key = "refresh_token", path = "/api/v1/account/",
+            samesite = getattr(settings, "REFRESH_COOKIE_SAMESITE", "Lax"),
+        )
         return response
