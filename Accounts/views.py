@@ -2,6 +2,10 @@ from datetime import timedelta
 import logging
 import re
 
+from rest_framework_simplejwt.token_blacklist.models import (
+    BlacklistedToken,
+    OutstandingToken,
+)
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from google.auth.transport import requests as google_requests
 from rest_framework_simplejwt.exceptions import TokenError
@@ -20,10 +24,10 @@ from rest_framework import status
 from django.conf import settings
 from django.core import signing
 
-from .serializers import (EmailVerificationSerializer, LoginSerializer,
-    PasswordChangeSerializer, ProfileUpdateSerializer,
-    RegisterSerializer, ResendVerificationSerializer,
-    UserSerializer,GoogleAuthSerializer)
+from .serializers import (EmailVerificationSerializer, GoogleAuthSerializer,
+    LoginSerializer, PasswordChangeSerializer,
+    ProfileUpdateSerializer, RegisterSerializer,
+    ResendVerificationSerializer, UserSerializer)
 
 User = get_user_model()
 logger = logging.getLogger(__name__)
@@ -365,22 +369,28 @@ class PasswordChangeView(APIView):
         )
         serializer.is_valid(raise_exception = True)
 
-        request.user.set_password(
-            serializer.validated_data["new_password"]
-        )
-        request.user.save(update_fields = ["password", "updated_at"])
+        with transaction.atomic():
+            request.user.set_password(
+                serializer.validated_data["new_password"]
+            )
+            request.user.save(
+                update_fields = ["password", "updated_at"]
+            )
+
+            # Invalidate every outstanding refresh token for this user.
+            outstanding_tokens = OutstandingToken.objects.filter(
+                user = request.user
+            )
+
+            for outstanding_token in outstanding_tokens:
+                BlacklistedToken.objects.get_or_create(
+                    outstanding_token = outstanding_token
+                )
 
         response = Response(
-            {"detail": "Password changed successfully."},
+            {"detail": "Password changed successfully. Please log in again."},
             status = status.HTTP_200_OK,
         )
-
-        raw_token = request.COOKIES.get("refresh_token")
-        if raw_token:
-            try:
-                RefreshToken(raw_token).blacklist()
-            except TokenError:
-                pass
 
         clear_refresh_cookie(response)
         return response
