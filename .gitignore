@@ -23,3 +23,6 @@ GoogleClientInformation.json
 
 # SQLite database
 *.sqlite3
+*.zip
+
+*.zip
