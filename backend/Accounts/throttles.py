@@ -1,4 +1,4 @@
-from rest_framework.exceptions import ImproperlyConfigured
+from django.core.exceptions import ImproperlyConfigured
 from rest_framework.throttling import ScopedRateThrottle
 
 
