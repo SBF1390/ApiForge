@@ -363,6 +363,18 @@ class PasswordChangeView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
+        # Google-only accounts cannot change passwords locally.
+        if request.user.google_id:
+            return Response(
+                {
+                    "detail": (
+                        "Password changes are unavailable for Google accounts. "
+                        "Manage your password through Google."
+                    )
+                },
+                status = status.HTTP_403_FORBIDDEN,
+            )
+
         serializer = PasswordChangeSerializer(
             data = request.data,
             context = {"request": request},
