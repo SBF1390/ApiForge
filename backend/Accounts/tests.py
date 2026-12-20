@@ -98,7 +98,7 @@ class AccountsTestCase(TestCase):
 
     def assert_refresh_token_blacklisted(self, refresh):
         return BlacklistedToken.objects.filter(
-            outstanding_token__jti = refresh["jti"],
+            token__jti = refresh["jti"],
         ).exists()
 
 

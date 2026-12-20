@@ -92,7 +92,7 @@ def invalidate_user_refresh_tokens(user):
 
     for outstanding_token in outstanding_tokens:
         BlacklistedToken.objects.get_or_create(
-            outstanding_token = outstanding_token
+            token = outstanding_token
         )
 
 def send_email_change_verification(change_request):
@@ -583,7 +583,7 @@ class PasswordChangeView(APIView):
 
             for outstanding_token in outstanding_tokens:
                 BlacklistedToken.objects.get_or_create(
-                    outstanding_token = outstanding_token
+                    token = outstanding_token
                 )
 
         response = Response(
@@ -1217,7 +1217,7 @@ class PasswordResetConfirmView(APIView):
                 user.set_password(serializer.validated_data["new_password"])
                 user.save(update_fields = ["password", "updated_at"])
                 for token in OutstandingToken.objects.filter(user = user):
-                    BlacklistedToken.objects.get_or_create(outstanding_token = token)
+                    BlacklistedToken.objects.get_or_create(token = token)
         except User.DoesNotExist:
             return Response({"detail": "Invalid password reset token."}, status = status.HTTP_400_BAD_REQUEST)
 
